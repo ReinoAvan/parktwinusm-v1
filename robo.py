@@ -7,22 +7,46 @@ os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
 
 import asyncio
 import json
+from dotenv import load_dotenv
+from urllib.parse import quote
 from pathlib import Path
 import queue
 import threading
 import time
+# Buffer frame CCTV terbaru
+LATEST_FRAME = None
+LATEST_FRAME_SEQ = 0
+LATEST_CAPTURED_AT = None
+LATEST_TIMESTAMP_SOURCE = None
+LATEST_FRAME_LOCK = threading.Lock()
+STREAM_READER_STOP = threading.Event()
+STREAM_READ_FAILED = threading.Event()
 import cv2
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 import websockets
 from ultralytics import YOLO
 from osd_timestamp import CameraTimestampExtractor
 
-# ================= KONFIGURASI =================
 BASE_DIR = Path(__file__).resolve().parent
-MODEL_PATH = str(BASE_DIR / "dataset" / "bestB.pt")
-ROI_JSON_PATH = str(BASE_DIR / "slots_roi.json")
-RTSP_URL = "rtsp://arma:ha5ewh@10.71.10.101:554/user=arma_password=ha5ewh_channel=1_stream=0.sdp"
 
+# Memuat konfigurasi CCTV dari .env
+load_dotenv(BASE_DIR / ".env")
+
+MODEL_PATH = str(BASE_DIR / "dataset" / "best.pt")
+ROI_JSON_PATH = str(BASE_DIR / "slots_roi.json")
+
+# Konfigurasi RTSP CCTV
+RTSP_USER = quote(os.getenv("RTSP_USER", ""), safe="")
+RTSP_PASSWORD = quote(os.getenv("RTSP_PASSWORD", ""), safe="")
+RTSP_HOST = os.getenv("RTSP_HOST", "")
+RTSP_PORT = os.getenv("RTSP_PORT", "554")
+RTSP_PATH = os.getenv("RTSP_PATH", "")
+
+RTSP_URL = (
+    f"rtsp://{RTSP_USER}:{RTSP_PASSWORD}"
+    f"@{RTSP_HOST}:{RTSP_PORT}{RTSP_PATH}"
+)
 # Jika resolusi frame saat runtime berbeda dari saat menggambar ROI, isi ROI_REF_SIZE (misal (1280, 720))
 # atau biarkan None untuk memakai koordinat mentah di slots_roi.json
 ROI_REF_SIZE = (1280, 720)
@@ -44,13 +68,94 @@ MAX_FRAME_MEAN = 235.0
 MAX_BAD_FRAMES = 60
 MAX_READ_FAILURES = 10  # toleransi gagal baca beruntun sebelum reconnect
 DEBOUNCE_FRAMES = 3  # butuh N frame konsisten sebelum status berubah
-SHOW_WINDOW = True
+SHOW_WINDOW = False
 SLOT_MATCH_IOU = 0.4
 SLOT_EMPTY = "Slot Kosong"
 SLOT_OCCUPIED = "Slot Terisi"
 # ===============================================
 
 TELEMETRY_QUEUE: "queue.Queue[str]" = queue.Queue(maxsize=32)
+
+# Frame hasil YOLO untuk website streaming
+LATEST_JPEG = None
+FRAME_LOCK = threading.Lock()
+
+class VideoStreamHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/":
+            html = """
+            <!DOCTYPE html>
+            <html lang="id">
+            <head>
+                <meta charset="UTF-8">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <title>USM ParkTwin - CCTV YOLO</title>
+                <style>
+                    body {
+                        margin: 0;
+                        padding: 20px;
+                        background: #111827;
+                        color: white;
+                        font-family: Arial, sans-serif;
+                        text-align: center;
+                    }
+                    img {
+                        width: 100%;
+                        max-width: 1280px;
+                        height: auto;
+                        border: 2px solid #374151;
+                        border-radius: 10px;
+                    }
+                </style>
+            </head>
+            <body>
+                <h2>USM ParkTwin</h2>
+                <p>Live CCTV dengan Deteksi YOLO26</p>
+                <img src="/video" alt="Live CCTV YOLO">
+            </body>
+            </html>
+            """
+            content = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+
+        elif self.path == "/video":
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                "multipart/x-mixed-replace; boundary=frame"
+            )
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            try:
+                while True:
+                    with FRAME_LOCK:
+                        jpeg = LATEST_JPEG
+
+                    if jpeg is not None:
+                        self.wfile.write(b"--frame\r\n")
+                        self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                        self.wfile.write(
+                            f"Content-Length: {len(jpeg)}\r\n\r\n".encode()
+                        )
+                        self.wfile.write(jpeg)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+
+                    time.sleep(0.08)
+
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        else:
+            self.send_error(404)
+
+    def log_message(self, format, *args):
+        pass
 
 
 async def ws_client_loop(url: str, stop_event: threading.Event):
@@ -102,6 +207,7 @@ def enqueue_telemetry(
         message["capturedAt"] = captured_at
     if timestamp_source:
         message["timestampSource"] = timestamp_source
+
     raw = json.dumps(message)
     if TELEMETRY_QUEUE.full():
         try:
@@ -151,6 +257,97 @@ def open_stream(url: str, retry_delay: float = 2.0):
         print(f"Menunggu stream RTSP valid... coba ulang {retry_delay} detik")
         time.sleep(retry_delay)
 
+def start_latest_frame_reader(cap, ts_extractor):
+    global LATEST_FRAME, LATEST_FRAME_SEQ
+    global LATEST_CAPTURED_AT, LATEST_TIMESTAMP_SOURCE
+
+    STREAM_READER_STOP.clear()
+    STREAM_READ_FAILED.clear()
+
+    def reader():
+        global LATEST_FRAME, LATEST_FRAME_SEQ
+        global LATEST_CAPTURED_AT, LATEST_TIMESTAMP_SOURCE
+
+        bad_frame_count = 0
+        last_timestamp_extract_at = 0.0
+        cached_captured_at = None
+        cached_timestamp_source = None
+
+        while not STREAM_READER_STOP.is_set():
+            ret, frame = cap.read()
+
+            if not ret or frame is None:
+                STREAM_READ_FAILED.set()
+                break
+
+            if is_white_or_corrupt(frame):
+                bad_frame_count += 1
+
+                if bad_frame_count >= MAX_BAD_FRAMES:
+                    STREAM_READ_FAILED.set()
+                    break
+
+                continue
+
+            bad_frame_count = 0
+
+            now = time.monotonic()
+            if now - last_timestamp_extract_at >= 1.0:
+                cached_captured_at, cached_timestamp_source = (
+                    ts_extractor.extract(cap, frame)
+                )
+                last_timestamp_extract_at = now
+
+            with LATEST_FRAME_LOCK:
+                LATEST_FRAME = frame
+                LATEST_FRAME_SEQ += 1
+                LATEST_CAPTURED_AT = cached_captured_at
+                LATEST_TIMESTAMP_SOURCE = cached_timestamp_source
+
+    thread = threading.Thread(
+        target=reader,
+        daemon=True
+    )
+    thread.start()
+
+    return thread
+
+def reconnect_stream(cap, reader_thread, ts_extractor):
+    global LATEST_FRAME, LATEST_FRAME_SEQ
+    global LATEST_CAPTURED_AT, LATEST_TIMESTAMP_SOURCE
+
+    print("Stream terputus, mencoba reconnect...")
+
+    STREAM_READER_STOP.set()
+    cap.release()
+    reader_thread.join(timeout=6)
+
+    if reader_thread.is_alive():
+        raise RuntimeError(
+            "Thread RTSP lama belum berhenti. Reconnect dibatalkan."
+        )
+
+    ts_extractor.reset()
+
+    new_cap, first_frame = open_stream(RTSP_URL)
+    captured_at, timestamp_source = ts_extractor.extract(
+        new_cap, first_frame
+    )
+
+    with LATEST_FRAME_LOCK:
+        LATEST_FRAME = first_frame
+        LATEST_FRAME_SEQ += 1
+        LATEST_CAPTURED_AT = captured_at
+        LATEST_TIMESTAMP_SOURCE = timestamp_source
+
+    new_reader_thread = start_latest_frame_reader(
+        new_cap, ts_extractor
+    )
+
+    print("Stream berhasil tersambung kembali.")
+
+    return new_cap, None, new_reader_thread
+
 
 def box_iou(a, b) -> float:
     ax1, ay1, ax2, ay2 = a
@@ -167,6 +364,19 @@ def box_iou(a, b) -> float:
 
 
 def main():
+    global LATEST_JPEG, LATEST_FRAME, LATEST_FRAME_SEQ
+    global LATEST_CAPTURED_AT, LATEST_TIMESTAMP_SOURCE
+    http_server = ThreadingHTTPServer(
+        ("0.0.0.0", 8080),
+        VideoStreamHandler
+    )
+    http_thread = threading.Thread(
+        target=http_server.serve_forever,
+        daemon=True
+    )
+    http_thread.start()
+
+    print("[WEB] Website CCTV YOLO aktif di http://localhost:8080")
     stop_event = threading.Event()
     start_ws_client_thread(NESTJS_WS_URL, stop_event)
     time.sleep(0.3)
@@ -203,54 +413,86 @@ def main():
 
     ts_extractor = CameraTimestampExtractor()
 
+    # Cache timestamp agar tidak diproses pada setiap frame
+    last_timestamp_extract_at = 0.0
+    cached_captured_at = None
+    cached_timestamp_source = None
+
     win_name = "ComVis Parking -> NestJS Digital Twin"
     if SHOW_WINDOW:
         cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
 
-    pending_frame = first_frame
+    pending_frame = None
     bad_frame_streak = 0
     read_fail_streak = 0
     frame_count = 0
+
+    # Ambil timestamp frame pertama
+    initial_captured_at, initial_timestamp_source = (
+        ts_extractor.extract(cap, first_frame)
+    )
+
+    # Mulai pembaca CCTV pada thread terpisah
+    with LATEST_FRAME_LOCK:
+        LATEST_FRAME = first_frame
+        LATEST_FRAME_SEQ += 1
+        LATEST_CAPTURED_AT = initial_captured_at
+        LATEST_TIMESTAMP_SOURCE = initial_timestamp_source
+
+    reader_thread = start_latest_frame_reader(cap, ts_extractor)
     last_sent_status: dict[str, str] = {}
     last_sent_at = 0.0
+    last_processed_seq = -1
 
     try:
         while True:
-            if pending_frame is not None:
-                frame = pending_frame
-                pending_frame = None
-            else:
-                ret, frame = cap.read()
-                if not ret or frame is None:
-                    read_fail_streak += 1
-                    if read_fail_streak >= MAX_READ_FAILURES:
-                        print("Stream terputus, reconnect...")
-                        cap.release()
-                        ts_extractor.reset()
-                        cap, pending_frame = open_stream(RTSP_URL)
-                        bad_frame_streak = 0
-                        read_fail_streak = 0
-                    else:
-                        time.sleep(0.05)
-                    continue
+            # Periksa kegagalan pembacaan CCTV
+            if STREAM_READ_FAILED.is_set():
+                cap, pending_frame, reader_thread = reconnect_stream(
+                    cap, reader_thread, ts_extractor
+                )
 
-            read_fail_streak = 0
-
-            if is_white_or_corrupt(frame):
-                bad_frame_streak += 1
-                if bad_frame_streak >= MAX_BAD_FRAMES:
-                    print("Terlalu banyak frame putih/rusak, reconnect...")
-                    cap.release()
-                    ts_extractor.reset()
-                    cap, pending_frame = open_stream(RTSP_URL)
-                    bad_frame_streak = 0
+                bad_frame_streak = 0
+                read_fail_streak = 0
+                last_timestamp_extract_at = 0.0
+                cached_captured_at = None
+                cached_timestamp_source = None
                 continue
 
-            bad_frame_streak = 0
+            # Ambil hanya frame CCTV yang memiliki nomor urut baru
+            with LATEST_FRAME_LOCK:
+                if (
+                    LATEST_FRAME is None
+                    or LATEST_FRAME_SEQ == last_processed_seq
+                ):
+                    frame = None
+                    current_seq = last_processed_seq
+                else:
+                    frame = LATEST_FRAME.copy()
+                    current_seq = LATEST_FRAME_SEQ
+                    captured_at = LATEST_CAPTURED_AT
+                    timestamp_source = LATEST_TIMESTAMP_SOURCE
 
-            captured_at, timestamp_source = ts_extractor.extract(cap, frame)
-            results = model.predict(source=frame, conf=CONF_THRESH, verbose=False)
+            if frame is None:
+                time.sleep(0.005)
+                continue
+
+            last_processed_seq = current_seq
+            read_fail_streak = 0
+
+            # Inferensi YOLO26 tetap dijalankan pada setiap frame
+            results = model.predict(source=frame, conf=CONF_THRESH, imgsz=416, verbose=False)
+            
             r = results[0]
+
+            if (frame_count + 1) % 30 == 0:
+                print(
+                    f"[PERFORMA] Frame: {frame_count + 1} | "
+                    f"Resolusi: {frame.shape[1]}x{frame.shape[0]} | "
+                    f"Preprocess: {r.speed['preprocess']:.1f} ms | "
+                    f"Inferensi: {r.speed['inference']:.1f} ms | "
+                    f"Postprocess: {r.speed['postprocess']:.1f} ms"
+                )
 
             matched = {}
             if r.boxes is not None and len(r.boxes) > 0:
@@ -305,23 +547,39 @@ def main():
                 for key in current_status
             )
             if status_changed or sent_at - last_sent_at >= 1.0:
-                enqueue_telemetry(current_status, captured_at, timestamp_source)
+                # Ambil timestamp CCTV terbaru tepat sebelum mengirim telemetry.
+                with LATEST_FRAME_LOCK:
+                    telemetry_captured_at = LATEST_CAPTURED_AT
+                    telemetry_timestamp_source = LATEST_TIMESTAMP_SOURCE
+
+                enqueue_telemetry(
+                    current_status,
+                    telemetry_captured_at,
+                    telemetry_timestamp_source
+                )
                 last_sent_status = dict(current_status)
                 last_sent_at = sent_at
 
-            if SHOW_WINDOW:
-                vis = frame.copy()
-                for roi_id, poly in polygons.items():
-                    twin_id = SLOT_ID_MAP.get(roi_id, roi_id)
-                    is_occ = current_status[twin_id] == "Occupied"
-                    color = (0, 0, 255) if is_occ else (0, 255, 0)
-                    # Render only the slot polygon + label; keep matched YOLO slot boxes internal.
-                    cv2.polylines(vis, [poly], True, color, 2)
-                    x0, y0 = int(poly[0][0]), max(20, int(poly[0][1]) - 8)
-                    label = f"{twin_id}: {SLOT_OCCUPIED if is_occ else SLOT_EMPTY}"
-                    cv2.putText(vis, label, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
-                    cv2.putText(vis, label, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+            vis = frame.copy()
+            for roi_id, poly in polygons.items():
+                twin_id = SLOT_ID_MAP.get(roi_id, roi_id)
+                is_occ = current_status[twin_id] == "Occupied"
+                color = (0, 0, 255) if is_occ else (0, 255, 0)
+                cv2.polylines(vis, [poly], True, color, 2)
+                x0, y0 = int(poly[0][0]), max(20, int(poly[0][1]) - 8)
+                label = f"{twin_id}: {SLOT_OCCUPIED if is_occ else SLOT_EMPTY}"
+                cv2.putText(vis, label, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+                cv2.putText(vis, label, (x0, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
 
+            # Simpan frame JPEG terbaru untuk website
+            success, jpeg_buffer = cv2.imencode(
+                ".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 75]
+            )
+            if success:
+                with FRAME_LOCK:
+                    LATEST_JPEG = jpeg_buffer.tobytes()
+
+            if SHOW_WINDOW:
                 cv2.imshow(win_name, vis)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q") or key == 27:
@@ -330,9 +588,21 @@ def main():
             frame_count += 1
     finally:
         stop_event.set()
+
+        # Hentikan thread pembaca CCTV
+        STREAM_READER_STOP.set()
         cap.release()
+        reader_thread.join(timeout=6)
+
+        if reader_thread.is_alive():
+            print("Peringatan: thread pembaca CCTV belum berhenti.")
+
+        http_server.shutdown()
+        http_server.server_close()
+
         if SHOW_WINDOW:
             cv2.destroyAllWindows()
+
         print(f"Selesai. Total frame diproses: {frame_count}")
 
 
