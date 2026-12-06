@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1220" />
+  <title>Digital Twin Parking · Universitas Semarang</title>
+  <link rel="stylesheet" href="./css/dashboard.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo-mark" aria-hidden="true"><span>US</span></div>
+        <div class="brand-copy">
+          <span class="brand-kicker">UNIVERSITAS SEMARANG</span>
+          <h1>Digital Twin Parking</h1>
+          <p>Motorcycle Parking Occupancy Monitoring</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="status-pill" id="connectionPill" title="WebSocket status">
+          <span class="status-dot" id="wsDot"></span>
+          <span id="wsLabel">Offline</span>
+        </div>
+        <div class="sync" id="syncBox">
+          <span id="syncSourceLabel">Last update · WIB</span>
+          <strong id="lastSync">--:--:--</strong>
+          <em id="syncState">Belum terhubung</em>
+        </div>
+        <button id="fullscreenBtn" type="button" title="Fullscreen dashboard">
+          <span aria-hidden="true">⛶</span> Fullscreen
+        </button>
+      </div>
+    </header>
+
+    <main class="content">
+      <section class="panel map-panel" id="mapPanel" aria-label="Digital twin parking map">
+        <div class="panel-head map-head">
+          <h2>DENAH PARKIR 2D – BLOK A–D</h2>
+          <div class="map-actions">
+            <div class="map-legend" aria-label="Map legend">
+              <span><i class="chip chip-avail"></i>Tersedia</span>
+              <span><i class="chip chip-occ"></i>Terisi</span>
+              <span><i class="chip chip-idle"></i>Tidak aktif</span>
+            </div>
+            <div class="zoom-controls" aria-label="Kontrol zoom peta">
+              <button id="zoomOutBtn" type="button" title="Perkecil peta">−</button>
+              <button id="zoomResetBtn" type="button" title="Reset posisi dan zoom peta">Reset</button>
+              <button id="zoomInBtn" type="button" title="Perbesar peta">+</button>
+            </div>
+            <button id="mapFullscreenBtn" type="button" title="Fullscreen peta">
+              <span aria-hidden="true">⛶</span> Peta
+            </button>
+          </div>
+        </div>
+        <div id="stage">
+          <canvas id="parkingCanvas"></canvas>
+
+          <div class="map-fullscreen-hud" id="mapFullscreenHud">
+            <button id="exitMapFullscreenBtn" type="button" title="Keluar mode fullscreen peta (Esc)">
+              <span aria-hidden="true">✕</span> Keluar
+            </button>
+
+            <div class="map-float" id="mapFloat" aria-live="polite">
+              <div class="float-metric">
+                <span class="info-dot ok-dot" aria-hidden="true"></span>
+                <span class="float-label">Tersedia</span>
+                <strong class="ok" id="floatAvail">—</strong>
+              </div>
+              <div class="float-sep"></div>
+              <div class="float-metric">
+                <span class="info-dot total-dot" aria-hidden="true"></span>
+                <span class="float-label">Total</span>
+                <strong class="total" id="floatTotal">—</strong>
+              </div>
+              <div class="float-sep"></div>
+              <div class="float-metric">
+                <span class="info-dot bad-dot" aria-hidden="true"></span>
+                <span class="float-label">Terisi</span>
+                <strong class="bad" id="floatOcc">—</strong>
+              </div>
+              <span class="float-state" id="floatState">STALE</span>
+            </div>
+
+            <div class="zoom-controls fs-zoom" aria-label="Kontrol zoom fullscreen">
+              <button id="fsZoomOutBtn" type="button" title="Perkecil peta">−</button>
+              <button id="fsZoomResetBtn" type="button" title="Reset posisi dan zoom peta">Reset</button>
+              <button id="fsZoomInBtn" type="button" title="Perbesar peta">+</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="sidebar">
+        <section class="panel occupancy-summary" aria-label="Ringkasan okupansi parkir">
+          <article class="info-card available-card">
+            <div class="info-label">
+              <span class="info-dot ok-dot" aria-hidden="true"></span>
+              <span>Slot Tersedia</span>
+            </div>
+            <strong class="info-value ok" id="hAvail">—</strong>
+          </article>
+
+          <article class="info-card total-card">
+            <div class="info-label">
+              <span class="info-dot total-dot" aria-hidden="true"></span>
+              <span>Total Slot</span>
+            </div>
+            <strong class="info-value total" id="hTotal">—</strong>
+          </article>
+
+          <article class="info-card occupied-card">
+            <div class="info-label">
+              <span class="info-dot bad-dot" aria-hidden="true"></span>
+              <span>Slot Terisi</span>
+            </div>
+            <strong class="info-value bad" id="hOcc">—</strong>
+          </article>
+        </section>
+
+        <section class="panel blocks-panel" aria-label="Availability by block">
+          <div class="panel-head compact">
+            <h2>KETERSEDIAAN PER BLOK</h2>
+          </div>
+          <p class="block-recommendation" id="blockRecommendation">Rekomendasi: —</p>
+          <div id="hBlocks" class="block-list"></div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script src="./js/config.js"></script>
+  <script src="./js/layout-builder.js"></script>
+  <script src="./js/renderer-2d.js"></script>
+  <script src="./js/fullscreen.js"></script>
+  <script>
+    window.PARKING_WS_URL = "wss://mtv-certificates-firms-cir.trycloudflare.com/ws";
+  </script>
+  <script src="./js/telemetry-client.js"></script>
+</body>
+</html>
